@@ -1,0 +1,705 @@
+/* =====================================================================
+ *  CatanLang - Analizador léxico, sintáctico y semántico (JavaCC 7.0.13)
+ *  Archivo: src/AnalizadorLexico/Grammar.jj
+ * ===================================================================== */
+
+options {
+    STATIC = false;          // permite crear varias instancias del analizador
+    UNICODE_INPUT = true;    // acepta acentos y ñ dentro de cadenas y comentarios
+}
+
+PARSER_BEGIN(CatanParser)
+package AnalizadorLexico;
+
+import java.util.*;
+
+public class CatanParser {
+
+    public final List<ErrorCompilacion> errores = new ArrayList<ErrorCompilacion>();
+    public final TablaSimbolos tabla = new TablaSimbolos();
+    private boolean ultimoFactorCero = false;   // para detectar división entre cero
+
+
+    /* ---------------------------------------------------------------------
+     *  Reporte de errores
+     * ------------------------------------------------------------------- */
+
+    void errorSemantico(String codigo, Token t, String mensaje) {
+        errores.add(new ErrorCompilacion("Semantico", codigo, t.beginLine, t.beginColumn, mensaje));
+    }
+
+    void advertencia(String codigo, Token t, String mensaje) {
+        errores.add(new ErrorCompilacion("Advertencia", codigo, t.beginLine, t.beginColumn, mensaje));
+    }
+
+    /** Convierte una ParseException en un error sintáctico con código y mensaje en español. */
+    void errorSintactico(ParseException e) {
+        Token t = (e.currentToken != null && e.currentToken.next != null) ? e.currentToken.next : getToken(1);
+        Set<Integer> esperados = new TreeSet<Integer>();
+        if (e.expectedTokenSequences != null)
+            for (int[] seq : e.expectedTokenSequences)
+                if (seq.length > 0) esperados.add(seq[0]);
+
+        String codigo, descripcion;
+        if (esperados.contains(PR_INICIAR))            { codigo = "SIN01"; descripcion = "El programa debe comenzar con 'Iniciar'"; }
+        else if (esperados.contains(PR_FINAL))         { codigo = "SIN02"; descripcion = "Falta 'Final' al terminar el programa"; }
+        else if (esperados.contains(EOF))              { codigo = "SIN03"; descripcion = "Hay contenido despues de 'Final'"; }
+        else if (esperados.contains(LLAVE_ABRE))       { codigo = "SIN04"; descripcion = "Falta '{' para abrir el bloque"; }
+        else if (esperados.contains(LLAVE_CIERRA)
+                 && esperados.size() == 1)             { codigo = "SIN05"; descripcion = "Falta '}' para cerrar el bloque"; }
+        else if (esperados.contains(PARENTESIS_CIERRA)
+                 && !esperados.contains(IDENTIFICADOR)) { codigo = "SIN06"; descripcion = "Falta ')'"; }
+        else if (esperados.contains(PARENTESIS_ABRE)
+                 && esperados.size() == 1)             { codigo = "SIN06"; descripcion = "Falta '(' despues de 'presume'"; }
+        else if (esperados.contains(ASIGNACION))       { codigo = "SIN07"; descripcion = "Falta el operador de asignacion '=' o '$'"; }
+        else if (esperados.contains(DE) || esperados.contains(HASTA))
+                                                       { codigo = "SIN08"; descripcion = "Estructura 'turno' incompleta (turno id de inicio hasta fin)"; }
+        else if (esperados.contains(IDENTIFICADOR)
+                 && esperados.contains(LITERAL_ENTERO)) { codigo = "SIN09"; descripcion = "Expresion invalida o incompleta"; }
+        else if (esperados.contains(IDENTIFICADOR))    { codigo = "SIN10"; descripcion = "Se esperaba un identificador"; }
+        else if (esperados.contains(LITERAL_ENTERO))   { codigo = "SIN11"; descripcion = "Opcion de 'puerto' invalida: debe ser un literal"; }
+        else                                           { codigo = "SIN12"; descripcion = "Token inesperado"; }
+
+        StringBuilder lista = new StringBuilder();
+        int n = 0;
+        for (int k : esperados) {
+            if (n == 5) { lista.append(", ..."); break; }
+            if (n > 0) lista.append(", ");
+            lista.append(tokenImage[k]);
+            n++;
+        }
+        int linea = Math.max(1, t.beginLine), columna = Math.max(1, t.beginColumn);
+        String encontrado = (t.kind == EOF) ? "fin de archivo" : "'" + t.image + "'";
+        errores.add(new ErrorCompilacion("Sintactico", codigo, linea, columna,
+                descripcion + ". Se encontro " + encontrado + (n > 0 ? "; se esperaba: " + lista : "")));
+    }
+
+
+    /* ---------------------------------------------------------------------
+     *  Recuperación de errores (modo pánico)
+     * ------------------------------------------------------------------- */
+
+    static boolean iniciaSentencia(int k) {
+        return k == PAJA || k == PIEDRA || k == MADERA || k == ARCILLA || k == OVEJA
+            || k == PR_CONSTANTE || k == IDENTIFICADOR || k == LADRON || k == TURNO
+            || k == HASTA_QUE || k == PUERTO || k == PRESUME;
+    }
+
+    static boolean esLiteral(int k) {
+        return k == LITERAL_ENTERO || k == LITERAL_DECIMAL || k == LITERAL_CADENA
+            || k == LITERAL_CARACTER || k == POBLADO || k == DESIERTO;
+    }
+
+    /** Descarta tokens hasta el inicio de una sentencia, '}', 'Final' o el fin de archivo. */
+    void recuperar() {
+        int k = getToken(1).kind;
+        while (!iniciaSentencia(k) && k != LLAVE_CIERRA && k != PR_FINAL && k != EOF) {
+            getNextToken();
+            k = getToken(1).kind;
+        }
+    }
+
+    /** Igual que recuperar(), pero también se detiene en '{'. */
+    void recuperarHastaBloque() {
+        int k = getToken(1).kind;
+        while (k != LLAVE_ABRE && !iniciaSentencia(k) && k != LLAVE_CIERRA && k != PR_FINAL && k != EOF) {
+            getNextToken();
+            k = getToken(1).kind;
+        }
+    }
+
+    /** Descarta un bloque { ... } completo, respetando llaves anidadas. */
+    void saltarBloque() {
+        int nivel = 0;
+        do {
+            Token t = getNextToken();
+            if (t.kind == LLAVE_ABRE) nivel++;
+            else if (t.kind == LLAVE_CIERRA) nivel--;
+            else if (t.kind == EOF) return;
+        } while (nivel > 0);
+    }
+
+
+    /* ---------------------------------------------------------------------
+     *  Acciones semánticas
+     * ------------------------------------------------------------------- */
+
+    void declarar(Token tipo, Token id, String tipoValor, Token asig, String categoria) {
+        if (tipoValor != null && !Tipos.asignable(tipo.image, tipoValor))
+            errorSemantico("SEM04", asig, "Tipos incompatibles: no se puede asignar " + tipoValor
+                    + " a '" + id.image + "' de tipo " + tipo.image);
+        Simbolo s = tabla.declarar(id.image, tipo.image, categoria, id.beginLine, tipoValor != null);
+        if (s == null) {
+            Simbolo previo = tabla.buscar(id.image);
+            errorSemantico("SEM02", id, "La variable '" + id.image + "' ya fue declarada en este ambito (linea "
+                    + previo.linea + ")");
+        }
+    }
+
+    void asignar(Token id, Token asig, String tipoValor) {
+        Simbolo s = tabla.buscar(id.image);
+        if (s == null) {
+            errorSemantico("SEM01", id, "La variable '" + id.image + "' no ha sido declarada");
+            return;
+        }
+        if (s.categoria.equals("constante")) {
+            errorSemantico("SEM03", id, "No se puede modificar la constante '" + id.image + "' (declarada con fija)");
+            return;
+        }
+        if (!Tipos.asignable(s.tipo, tipoValor))
+            errorSemantico("SEM04", asig, "Tipos incompatibles: no se puede asignar " + tipoValor
+                    + " a '" + id.image + "' de tipo " + s.tipo);
+        s.inicializada = true;
+    }
+
+    /** Registra el uso de una variable y devuelve su tipo. */
+    String usar(Token id) {
+        Simbolo s = tabla.buscar(id.image);
+        if (s == null) {
+            errorSemantico("SEM01", id, "La variable '" + id.image + "' no ha sido declarada");
+            return Tipos.ERROR;
+        }
+        s.usos++;
+        if (!s.inicializada && !s.advertida) {
+            advertencia("ADV01", id, "La variable '" + id.image + "' se usa antes de recibir un valor");
+            s.advertida = true;
+        }
+        return s.tipo;
+    }
+
+    String operar(Token op, String a, String b) {
+        String r = Tipos.aritmetica(op.image, a, b);
+        if (r == null) {
+            errorSemantico("SEM05", op, "Operacion invalida: " + a + " " + op.image + " " + b);
+            return Tipos.ERROR;
+        }
+        return r;
+    }
+
+    String comparar(Token op, String a, String b) {
+        if (!Tipos.comparables(op.image, a, b))
+            errorSemantico("SEM06", op, "Comparacion invalida: " + a + " " + op.image + " " + b);
+        return "arcilla";
+    }
+
+    void exigirBooleano(Token inicio, String tipo, String estructura) {
+        if (!tipo.equals(Tipos.ERROR) && !tipo.equals("arcilla"))
+            errorSemantico("SEM07", inicio, "La condicion de '" + estructura + "' debe ser arcilla (booleana), no " + tipo);
+    }
+
+    void revisarNoUsadas() {
+        for (Simbolo s : tabla.todos)
+            if (s.usos == 0)
+                errores.add(new ErrorCompilacion("Advertencia", "ADV02", s.linea, 0,
+                        "La " + s.categoria + " '" + s.nombre + "' se declara pero nunca se usa"));
+    }
+
+
+    /* ---------------------------------------------------------------------
+     *  Árbol sintáctico (con las producciones de la gramática del documento)
+     * ------------------------------------------------------------------- */
+
+    public Nodo raiz;
+    private final Deque<Nodo> pila = new ArrayDeque<Nodo>();
+    private Token ultimaHoja;   // último token que ya se agregó al árbol
+
+    /** Agrega como hojas del nodo actual los tokens consumidos desde la última hoja. */
+    void agregarHojas() {
+        if (ultimaHoja == null) ultimaHoja = token;
+        while (ultimaHoja != token) {
+            ultimaHoja = ultimaHoja.next;
+            if (ultimaHoja.kind != EOF && !pila.isEmpty()) pila.peek().hijos.add(new Nodo(ultimaHoja));
+        }
+    }
+
+    /** Abre un nodo para el no terminal y lo deja como nodo actual. */
+    void abrir(String noTerminal) {
+        agregarHojas();
+        Nodo n = new Nodo(noTerminal);
+        if (pila.isEmpty()) raiz = n;
+        else pila.peek().hijos.add(n);
+        pila.push(n);
+    }
+
+    void cerrar() {
+        agregarHojas();
+        pila.pop();
+    }
+
+    /** Para la recursión por la izquierda: el nodo actual pasa a ser el primer hijo de uno nuevo. */
+    void envolver(String noTerminal) {
+        agregarHojas();
+        Nodo hijo = pila.pop();
+        Nodo n = new Nodo(noTerminal);
+        n.hijos.add(hijo);
+        if (pila.isEmpty()) raiz = n;
+        else {
+            List<Nodo> hermanos = pila.peek().hijos;
+            hermanos.set(hermanos.size() - 1, n);
+        }
+        pila.push(n);
+    }
+
+    void vacio() {
+        pila.peek().hijos.add(Nodo.vacio());
+    }
+}
+PARSER_END(CatanParser)
+
+
+TOKEN_MGR_DECLS : {
+    public List<ErrorCompilacion> erroresLexicos = new ArrayList<ErrorCompilacion>();
+}
+
+
+/* ---------------------------------------------------------------------
+ *  6.1 SKIP: contenido que se ignora
+ * ------------------------------------------------------------------- */
+SKIP : {
+    " "
+  | "\t"
+  | "\r"
+  | "\n"
+  | "\f"
+  | < COMENTARIO_LINEA  : "//" (~["\n", "\r"])* >
+  | < COMENTARIO_BLOQUE : "/*" (~["*"])* "*" ("*" | ~["*", "/"] (~["*"])* "*")* "/" >
+}
+
+
+/* ---------------------------------------------------------------------
+ *  6.2 TOKEN: palabras reservadas
+ *  (van antes que IDENTIFICADOR para tener prioridad ante empates)
+ * ------------------------------------------------------------------- */
+
+/* Estructura del programa */
+TOKEN : {
+    < PR_INICIAR : "Iniciar" >
+  | < PR_FINAL   : "Final" >
+}
+
+/* Tipos de dato (TIPO_DATO) */
+TOKEN : {
+    < PAJA    : "paja" >       // int
+  | < PIEDRA  : "piedra" >     // float
+  | < MADERA  : "madera" >     // string
+  | < ARCILLA : "arcilla" >    // boolean
+  | < OVEJA   : "oveja" >      // char
+}
+
+/* Constantes */
+TOKEN : {
+    < PR_CONSTANTE : "fija" >  // const
+}
+
+/* Estructuras de control (ESTRUCTURA_CONTROL) */
+TOKEN : {
+    < LADRON    : "ladron" >     // if
+  | < TURNO     : "turno" >      // for
+  | < PUERTO    : "puerto" >     // case
+  | < HASTA_QUE : "hasta_que" >  // while
+}
+
+/* Palabras de enlace del turno: turno i de 0 hasta 4 (PALABRA_ENLACE) */
+TOKEN : {
+    < DE    : "de" >
+  | < HASTA : "hasta" >
+}
+
+/* Función de impresión (FUNCION_IMPRIMIR) */
+TOKEN : {
+    < PRESUME : "presume" >    // printf
+}
+
+/* Valores booleanos (VALOR_BOOLEANO) */
+TOKEN : {
+    < POBLADO  : "poblado" >   // true
+  | < DESIERTO : "desierto" >  // false
+}
+
+
+/* ---------------------------------------------------------------------
+ *  6.3 TOKEN: operadores y delimitadores
+ * ------------------------------------------------------------------- */
+
+/* Operadores aritméticos (OP_ARITMETICO) */
+TOKEN : {
+    < JUNTA   : "junta" >      // +
+  | < QUITA   : "quita" >      // -
+  | < COSECHA : "cosecha" >    // *
+  | < REPARTE : "reparte" >    // /
+}
+
+/* Operadores relacionales (OP_RELACIONAL) */
+TOKEN : {
+    < CAMBIA    : "cambia" >      // ==
+  | < NO_CAMBIA : "no_cambia?" >  // !=
+  | < MAS_QUE   : "mas_que" >     // >
+  | < MENOS_QUE : "menos_que" >   // <
+}
+
+/* Asignación y delimitadores */
+TOKEN : {
+    < ASIGNACION        : "=" | "$" >
+  | < LLAVE_ABRE        : "{" >
+  | < LLAVE_CIERRA      : "}" >
+  | < PARENTESIS_ABRE   : "(" >
+  | < PARENTESIS_CIERRA : ")" >
+}
+
+
+/* ---------------------------------------------------------------------
+ *  6.4 TOKEN: identificadores y literales
+ * ------------------------------------------------------------------- */
+TOKEN : {
+    < #LETRA   : ["a"-"z", "A"-"Z", "_"] >
+  | < #DIGITO  : ["0"-"9"] >
+  | < #ESCAPE  : "\\" ["n", "t", "r", "\"", "'", "\\"] >
+
+    /* piedra: 3.14 */
+  | < LITERAL_DECIMAL  : (<DIGITO>)+ "." (<DIGITO>)+ >
+    /* paja: 7 */
+  | < LITERAL_ENTERO   : (<DIGITO>)+ >
+    /* madera: "texto" */
+  | < LITERAL_CADENA   : "\"" ( ~["\"", "\\", "\n", "\r"] | <ESCAPE> )* "\"" >
+    /* oveja: 'A' */
+  | < LITERAL_CARACTER : "'"  ( ~["'", "\\", "\n", "\r"]  | <ESCAPE> )  "'" >
+
+  | < IDENTIFICADOR : <LETRA> ( <LETRA> | <DIGITO> )* >
+}
+
+
+/* ---------------------------------------------------------------------
+ *  6.6 Errores léxicos (siempre al final): se registran y se descartan
+ * ------------------------------------------------------------------- */
+SKIP : {
+    /* Comillas que se abren y no se cierran antes del fin de línea */
+    < CADENA_SIN_CERRAR : "\"" ( ~["\"", "\\", "\n", "\r"] | <ESCAPE> )* >
+      { erroresLexicos.add(new ErrorCompilacion("Lexico", "LEX02", input_stream.getBeginLine(),
+            input_stream.getBeginColumn(), "Cadena sin cerrar: " + image)); }
+    /* Cualquier otro símbolo que no pertenece al lenguaje: %, #, !, ... */
+  | < CARACTER_INVALIDO : ~[] >
+      { erroresLexicos.add(new ErrorCompilacion("Lexico", "LEX01", input_stream.getBeginLine(),
+            input_stream.getBeginColumn(), "Simbolo no reconocido '" + image + "'")); }
+}
+
+
+/* ---------------------------------------------------------------------
+ *  9. Gramática: programa y sentencias
+ * ------------------------------------------------------------------- */
+
+/* programa → Iniciar { sentencias } Final */
+void Programa() : {}
+{
+    { abrir("<programa>"); }
+    try { <PR_INICIAR> }   catch (ParseException e) { errorSintactico(e); }
+    try { <LLAVE_ABRE> }   catch (ParseException e) { errorSintactico(e); }
+    Sentencias()
+    try { <LLAVE_CIERRA> } catch (ParseException e) { errorSintactico(e); }
+    try { <PR_FINAL> }     catch (ParseException e) { errorSintactico(e); }
+    try { <EOF> }          catch (ParseException e) { errorSintactico(e); }
+    { cerrar(); revisarNoUsadas(); }
+}
+
+/* sentencias → sentencia sentencias | ε */
+void Sentencias() : {}
+{
+    {
+        abrir("<sentencias>");
+        int niveles = 1;
+        while (true) {
+            Token t = getToken(1);
+            if (t.kind == LLAVE_CIERRA || t.kind == PR_FINAL || t.kind == EOF) break;
+            if (iniciaSentencia(t.kind)) {
+                Sentencia();
+                abrir("<sentencias>");
+                niveles++;
+            } else {
+                errores.add(new ErrorCompilacion("Sintactico", "SIN12", t.beginLine, t.beginColumn,
+                        "Token inesperado: '" + t.image + "' no puede iniciar una sentencia"));
+                getNextToken();
+                recuperar();
+            }
+        }
+        vacio();
+        for (int i = 0; i < niveles; i++) cerrar();
+    }
+}
+
+/* sentencia → declaracion | constante | asignacion | si | para | mientras | caso | imprimir */
+void Sentencia() : {}
+{
+    { abrir("<sentencia>"); }
+    try {
+        (   Declaracion()
+          | Constante()
+          | Asignacion()
+          | Si()
+          | Para()
+          | Mientras()
+          | Caso()
+          | Imprimir()
+        )
+    } catch (ParseException e) {
+        errorSintactico(e);
+        recuperar();
+    }
+    { cerrar(); }
+}
+
+/* declaracion → tipo id [ = expresion ] */
+void Declaracion() : { Token tipo, id, asig = null; String valor = null; }
+{
+    { abrir("<declaracion>"); }
+    tipo = Tipo() id = <IDENTIFICADOR> [ asig = <ASIGNACION> valor = Expresion() ]
+    { cerrar(); declarar(tipo, id, valor, asig, "variable"); }
+}
+
+/* constante → fija tipo id = expresion */
+void Constante() : { Token tipo, id, asig; String valor; }
+{
+    { abrir("<constante>"); }
+    <PR_CONSTANTE> tipo = Tipo() id = <IDENTIFICADOR> asig = <ASIGNACION> valor = Expresion()
+    { cerrar(); declarar(tipo, id, valor, asig, "constante"); }
+}
+
+/* asignacion → id = expresion */
+void Asignacion() : { Token id, asig; String valor; }
+{
+    { abrir("<asignacion>"); }
+    id = <IDENTIFICADOR> asig = <ASIGNACION> valor = Expresion()
+    { cerrar(); asignar(id, asig, valor); }
+}
+
+/* si → ladron expresion bloque */
+void Si() : { Token t; }
+{
+    { abrir("<si>"); }
+    t = <LADRON> Condicion("ladron") Bloque("ladron (linea " + t.beginLine + ")")
+    { cerrar(); }
+}
+
+/* mientras → hasta_que expresion bloque */
+void Mientras() : { Token t; }
+{
+    { abrir("<mientras>"); }
+    t = <HASTA_QUE> Condicion("hasta_que") Bloque("hasta_que (linea " + t.beginLine + ")")
+    { cerrar(); }
+}
+
+/* Condición de ladron y hasta_que: debe ser de tipo arcilla */
+void Condicion(String estructura) : { Token inicio = getToken(1); String c; }
+{
+    try {
+        c = Expresion() { exigirBooleano(inicio, c, estructura); }
+    } catch (ParseException e) {
+        errorSintactico(e);
+        recuperarHastaBloque();
+    }
+}
+
+/* para → turno [ tipo ] id de expresion hasta expresion bloque */
+void Para() : { Token t, tipo = null, id, ini = null; String desde, hasta; }
+{
+    { abrir("<para>"); }
+    t = <TURNO> { tabla.abrirAmbito("turno (linea " + t.beginLine + ")"); }
+    try {
+        [ tipo = Tipo() ] id = <IDENTIFICADOR>
+        <DE> { ini = getToken(1); } desde = Expresion()
+        <HASTA> hasta = Expresion()
+        {
+            if (tipo != null) {
+                if (!tipo.image.equals("paja"))
+                    errorSemantico("SEM08", tipo, "La variable de control del turno debe ser paja, no " + tipo.image);
+                tabla.declarar(id.image, tipo.image, "control de turno", id.beginLine, true);
+                tabla.buscar(id.image).usos++;
+            } else {
+                Simbolo s = tabla.buscar(id.image);
+                if (s == null) {
+                    errorSemantico("SEM01", id, "La variable '" + id.image + "' no ha sido declarada");
+                } else if (s.categoria.equals("constante")) {
+                    errorSemantico("SEM03", id, "No se puede usar la constante '" + id.image + "' como control del turno");
+                } else {
+                    if (!s.tipo.equals("paja"))
+                        errorSemantico("SEM08", id, "La variable de control del turno debe ser paja, no " + s.tipo);
+                    s.inicializada = true;
+                    s.usos++;
+                }
+            }
+            if (!Tipos.esEntero(desde) || !Tipos.esEntero(hasta))
+                errorSemantico("SEM08", ini, "Los limites del turno deben ser paja (enteros): "
+                        + desde + " hasta " + hasta);
+        }
+    } catch (ParseException e) {
+        errorSintactico(e);
+        recuperarHastaBloque();
+    }
+    Bloque(null)
+    { tabla.cerrarAmbito(); cerrar(); }
+}
+
+/* caso → puerto expresion { opciones }    opciones → opcion opciones | opcion */
+void Caso() : { Token t; String selector = Tipos.ERROR; Set<String> vistos = new HashSet<String>(); }
+{
+    { abrir("<caso>"); }
+    t = <PUERTO>
+    try {
+        selector = Expresion()
+    } catch (ParseException e) {
+        errorSintactico(e);
+        recuperarHastaBloque();
+    }
+    try { <LLAVE_ABRE> } catch (ParseException e) { errorSintactico(e); }
+    {
+        abrir("<opciones>");
+        int opciones = 0;
+        while (true) {
+            Token k = getToken(1);
+            if (esLiteral(k.kind)) {
+                if (opciones > 0) abrir("<opciones>");
+                Opcion(selector, vistos);
+                opciones++;
+            } else if (k.kind == LLAVE_CIERRA || k.kind == PR_FINAL || k.kind == EOF) {
+                break;
+            } else {
+                errores.add(new ErrorCompilacion("Sintactico", "SIN11", k.beginLine, k.beginColumn,
+                        "Opcion de 'puerto' invalida: '" + k.image + "' no es un literal"));
+                getNextToken();
+                if (getToken(1).kind == LLAVE_ABRE) saltarBloque();
+            }
+        }
+        if (opciones == 0)
+            errores.add(new ErrorCompilacion("Sintactico", "SIN11", t.beginLine, t.beginColumn,
+                    "El 'puerto' debe tener al menos una opcion"));
+        for (int i = 0; i < Math.max(1, opciones); i++) cerrar();
+    }
+    try { <LLAVE_CIERRA> } catch (ParseException e) { errorSintactico(e); }
+    { cerrar(); }
+}
+
+/* opcion → literal bloque */
+void Opcion(String selector, Set<String> vistos) : { Token lit; String tipo; }
+{
+    { abrir("<opcion>"); }
+    lit = Literal()
+    {
+        tipo = Tipos.deLiteral(lit.kind);
+        if (!selector.equals(Tipos.ERROR) && !Tipos.comparables("cambia", selector, tipo))
+            errorSemantico("SEM09", lit, "La opcion " + lit.image + " (" + tipo
+                    + ") no es compatible con el selector del puerto (" + selector + ")");
+        if (!vistos.add(lit.image))
+            errorSemantico("SEM10", lit, "La opcion " + lit.image + " esta repetida en el puerto");
+    }
+    Bloque("opcion " + lit.image + " (linea " + lit.beginLine + ")")
+    { cerrar(); }
+}
+
+/* imprimir → presume ( expresion ) */
+void Imprimir() : {}
+{
+    { abrir("<imprimir>"); }
+    <PRESUME> <PARENTESIS_ABRE> Expresion() <PARENTESIS_CIERRA>
+    { cerrar(); }
+}
+
+/* bloque → { sentencias } */
+void Bloque(String ambito) : {}
+{
+    { abrir("<bloque>"); }
+    try { <LLAVE_ABRE> } catch (ParseException e) { errorSintactico(e); }
+    { if (ambito != null) tabla.abrirAmbito(ambito); }
+    Sentencias()
+    { if (ambito != null) tabla.cerrarAmbito(); }
+    try { <LLAVE_CIERRA> } catch (ParseException e) { errorSintactico(e); }
+    { cerrar(); }
+}
+
+/* tipo → paja | piedra | madera | arcilla | oveja */
+Token Tipo() : { Token t; }
+{
+    { abrir("<tipo>"); }
+    ( t = <PAJA> | t = <PIEDRA> | t = <MADERA> | t = <ARCILLA> | t = <OVEJA> )
+    { cerrar(); return t; }
+}
+
+
+/* ---------------------------------------------------------------------
+ *  9. Gramática: expresiones (cada producción devuelve el tipo)
+ * ------------------------------------------------------------------- */
+
+/* expresion → aritmetica op_rel aritmetica | aritmetica */
+String Expresion() : { String a, b; Token op; }
+{
+    { abrir("<expresion>"); }
+    a = Aritmetica()
+    [ { abrir("<op_rel>"); }
+      ( op = <CAMBIA> | op = <NO_CAMBIA> | op = <MAS_QUE> | op = <MENOS_QUE> )
+      { cerrar(); }
+      b = Aritmetica() { a = comparar(op, a, b); } ]
+    { cerrar(); return a; }
+}
+
+/* aritmetica → aritmetica op_suma termino | termino */
+String Aritmetica() : { String a, b; Token op; }
+{
+    { abrir("<aritmetica>"); }
+    a = Termino()
+    (
+      { envolver("<aritmetica>"); abrir("<op_suma>"); }
+      ( op = <JUNTA> | op = <QUITA> )
+      { cerrar(); }
+      b = Termino() { a = operar(op, a, b); }
+    )*
+    { cerrar(); return a; }
+}
+
+/* termino → termino op_mult factor | factor */
+String Termino() : { String a, b; Token op; }
+{
+    { abrir("<termino>"); }
+    a = Factor()
+    (
+      { envolver("<termino>"); abrir("<op_mult>"); }
+      ( op = <COSECHA> | op = <REPARTE> )
+      { cerrar(); }
+      b = Factor()
+      {
+          if (op.kind == REPARTE && ultimoFactorCero)
+              errorSemantico("SEM11", op, "Division entre cero");
+          a = operar(op, a, b);
+      }
+    )*
+    { cerrar(); return a; }
+}
+
+/* factor → literal | id | ( expresion ) | quita factor */
+String Factor() : { Token t; String tipo; }
+{
+    { abrir("<factor>"); }
+    (
+        t = Literal()
+        {
+            tipo = Tipos.deLiteral(t.kind);
+            ultimoFactorCero = (t.kind == LITERAL_ENTERO || t.kind == LITERAL_DECIMAL)
+                               && Double.parseDouble(t.image) == 0;
+        }
+      | t = <IDENTIFICADOR> { tipo = usar(t); ultimoFactorCero = false; }
+      | <PARENTESIS_ABRE> tipo = Expresion() <PARENTESIS_CIERRA> { ultimoFactorCero = false; }
+      | t = <QUITA> tipo = Factor()
+        {
+            if (!tipo.equals(Tipos.ERROR) && !Tipos.esNumerico(tipo)) {
+                errorSemantico("SEM05", t, "Operacion invalida: quita " + tipo);
+                tipo = Tipos.ERROR;
+            }
+        }
+    )
+    { cerrar(); return tipo; }
+}
+
+/* literal → entero | decimal | cadena | caracter | poblado | desierto */
+Token Literal() : { Token t; }
+{
+    { abrir("<literal>"); }
+    (   t = <LITERAL_ENTERO> | t = <LITERAL_DECIMAL> | t = <LITERAL_CADENA>
+      | t = <LITERAL_CARACTER> | t = <POBLADO> | t = <DESIERTO> )
+    { cerrar(); return t; }
+}

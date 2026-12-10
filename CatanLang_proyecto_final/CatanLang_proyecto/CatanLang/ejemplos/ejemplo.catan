@@ -1,0 +1,35 @@
+// Turno de un jugador de Catan
+Iniciar {
+    fija paja LIMITE = 7
+    paja cartas = 9
+    piedra puntos $ 2.5
+    madera jugador = "Ana"
+    arcilla ganador = desierto
+    oveja inicial = 'A'
+
+    ladron cartas mas_que LIMITE {
+        presume("El ladron te roba la mitad")
+        cartas = cartas reparte 2
+    }
+
+    turno paja i de 1 hasta 3 {
+        puntos = puntos junta i cosecha 0.5
+        presume(puntos)
+    }
+
+    hasta_que cartas menos_que 2 {
+        cartas = cartas quita 1
+    }
+
+    puerto cartas {
+        1 { presume(jugador junta " tiene una carta") }
+        0 { presume("Sin cartas") }
+    }
+
+    ladron puntos mas_que 10 {
+        ganador = poblado
+    }
+    presume(ganador)
+    presume(inicial)
+}
+Final

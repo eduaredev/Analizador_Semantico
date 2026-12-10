@@ -1,0 +1,7 @@
+Iniciar {
+    paja oro = 5 % 2
+    madera aviso = "sin cerrar
+    piedra dado = 3.
+    presume(oro)
+}
+Final

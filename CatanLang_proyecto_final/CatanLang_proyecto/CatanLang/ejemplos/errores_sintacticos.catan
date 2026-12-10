@@ -1,0 +1,11 @@
+Iniciar {
+    paja cartas = 7
+    piedra = 2.5
+    ladron cartas mas_que 3
+        presume("roba")
+    }
+    turno paja i 0 hasta 4 {
+        presume(i
+    }
+    cartas = cartas junta
+}

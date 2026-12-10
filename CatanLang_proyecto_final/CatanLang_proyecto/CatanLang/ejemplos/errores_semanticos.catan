@@ -1,0 +1,27 @@
+Iniciar {
+    fija paja MAX = 10
+    paja cartas = "siete"
+    paja cartas = 3
+    MAX = 12
+    total = cartas junta 1
+    madera nombre = "Ana"
+    piedra p = nombre cosecha 2
+    ladron cartas junta 1 {
+        presume(cartas reparte 0)
+    }
+    ladron nombre mas_que 5 {
+        presume(nombre)
+    }
+    turno piedra x de 0 hasta 2.5 {
+        presume(x)
+    }
+    puerto cartas {
+        1 { presume("uno") }
+        "dos" { presume("dos") }
+        1 { presume("otra vez uno") }
+    }
+    paja sinValor
+    presume(sinValor)
+    arcilla olvidada = poblado
+}
+Final
